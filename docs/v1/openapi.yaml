@@ -1,0 +1,1346 @@
+openapi: 3.0.3
+info:
+  title: efiro-api
+  description: >-
+    API for stored shipping labels, Ozon carriage documents, WB supply barcodes,
+    1688 cards, marketplace orders and statistics, WB stores, authenticated
+    marketplace media and queued Ozon price updates.
+    Errors are RFC 9457 Problem Details (application/problem+json) with a stable
+    code. Label and media path parsing errors use 400; range validation uses 422.
+    Card and price validation uses endpoint-specific 400 errors.
+    Order query validation returns 400 with a plain-text message.
+    Media URLs without checksum use Cache-Control: private, no-cache; only verified
+    checksum URLs use private, max-age=31536000, immutable (GET, HEAD and 304).
+  version: "1.0.0"
+servers:
+  - url: /
+    description: Current host
+security:
+  - LoginBearer: []
+paths:
+  /v1/login:
+    post:
+      summary: Вход в админку
+      operationId: login
+      security: []
+      description: Временная проверка kaimen / LKJ$0)_u0e9r. Возвращает подписанный токен входа на 7 дней и expires_at. HTTP_TOKEN_SIGNATURE_KEYS содержит ключи подписи, которые не выдаются клиенту.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [login, password]
+              properties:
+                login:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Токен полного доступа. Ответ не кэшируется.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at]
+                properties:
+                  token:
+                    type: string
+                    description: Подписанный Bearer-токен входа. Срок действия — 7 дней с момента выдачи, без продления при запросах.
+                  expires_at:
+                    type: integer
+                    format: int64
+                    description: Время истечения сеанса в секундах Unix. При достижении этого времени требуется новый вход.
+        "400":
+          description: Некорректный JSON запроса.
+        "401":
+          description: Неверный логин или пароль.
+        "415":
+          description: Требуется application/json.
+        "503":
+          description: HTTP_TOKEN_SIGNATURE_KEYS не настроен.
+  /v1/ozon/supply/erp/{erp_supply_id}/document/status:
+    get:
+      summary: Состояние общего документа грузомест Ozon
+      operationId: getOzonContainerDocumentStatus
+      description: Документ относится ко всей перевозке; несколько поставок ERP могут получить одинаковый PDF. client_id выбирает аккаунт и не является аутентификацией.
+      parameters:
+        - name: erp_supply_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Состояние документа
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OzonContainerDocument"
+        "400":
+          description: Не указан client_id.
+        "404":
+          description: Поставка ERP не найдена в указанном аккаунте.
+  /v1/ozon/supply/erp/{erp_supply_id}/document:
+    get:
+      summary: Получить общий PDF этикеток грузомест Ozon
+      operationId: getOzonContainerDocument
+      description: Документ относится ко всей перевозке; несколько поставок ERP могут получить одинаковый PDF. client_id выбирает аккаунт и не является аутентификацией.
+      parameters:
+        - name: erp_supply_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Общий PDF перевозки
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+          headers:
+            X-Ozon-Carriage-Id:
+              schema:
+                type: string
+            X-Document-Scope:
+              schema:
+                type: string
+                enum: [carriage]
+        "202":
+          description: Документ ещё не готов; повторить через 60 секунд.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OzonContainerDocument"
+        "400":
+          description: Не указан client_id.
+        "404":
+          description: Поставка ERP не найдена в указанном аккаунте.
+  /v1/ozon/card/{offer_id}/price:
+    post:
+      summary: Поставить обновление цены Ozon из себестоимости
+      operationId: queueOzonPrice
+      security:
+        - PriceWriteBearer: []
+        - LoginBearer: []
+      parameters:
+        - name: offer_id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cost]
+              properties:
+                cost:
+                  oneOf:
+                    - type: string
+                    - type: number
+                  description: Положительная себестоимость в CNY, не более двух значащих десятичных знаков, максимум 9999999999999999.99. Строка предпочтительна для точной передачи decimal.
+                  example: "79.00"
+      responses:
+        "202":
+          description: Задание сохранено. Цена ещё не отправлена в Ozon. Тело ответа отсутствует.
+        "400":
+          description: Пустой offer_id (invalid_offer_id), некорректный cost или JSON (invalid_cost).
+        "401":
+          description: Неверный токен; code invalid_price_write_token.
+        "404":
+          description: Карточка не найдена; code ozon_card_not_found.
+        "409":
+          description: Задание обрабатывается; code ozon_price_busy. Повторить после завершения обработки или истечения аренды.
+        "500":
+          description: Внутренняя ошибка; задание не подтверждено.
+  /v1/1688/card/{offer_id}:
+    get:
+      summary: Получить сохранённую карточку 1688
+      operationId: get1688Card
+      parameters:
+        - name: offer_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: sku_id
+          in: query
+          required: false
+          description: Один положительный SKU ID. Без параметра возвращаются все варианты товара, включая вариант без SKU. Пустое или повторяющееся значение недопустимо.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Все варианты offerId либо конкретная пара offerId + sku_id в data; пустой массив, если совпадений нет.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cards1688"
+        "400":
+          description: Некорректный offer_id или sku_id (application/problem+json; коды invalid_offer_ids и invalid_sku_id).
+        "500":
+          description: Внутренняя ошибка (application/problem+json).
+  /v1/1688/card:
+    get:
+      summary: Получить сохранённые карточки 1688
+      operationId: get1688Cards
+      description: >-
+        Без id и offer_ids возвращает страницу товаров из 1688.card,
+        включая title, price и image. При передаче offer_ids читает исходные карточки
+        из 1688.card. Параметр id выбирает карточку по её строковому id независимо
+        от страницы и возвращает один объект Card1688 без обёртки data.
+        В этом объекте stores содержит размещения товара в магазинах WB.
+        Если карточка с таким id не найдена, возвращает 404 card_not_found.
+        Без id ответ содержит массив data без общего количества страниц;
+        если товары не найдены, массив пустой.
+      parameters:
+        - name: id
+          in: query
+          required: false
+          description: Одна непустая строка ID карточки, включая UUID. Нельзя совмещать с offer_ids. При передаче id параметр page игнорируется.
+          schema:
+            type: string
+            minLength: 1
+        - name: offer_ids
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: Повторяющийся параметр offer_ids. Повторы ID удаляются; результат сортируется по offer_id и sku_id.
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 100
+            items:
+              type: integer
+              format: int64
+              minimum: 1
+        - name: page
+          in: query
+          required: false
+          description: Номер страницы, начиная с 1. Используется, если id и offer_ids не переданы; размер страницы — 50 записей.
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+      responses:
+        "200":
+          description: При передаче id — один объект товара. Без id — объект с массивом data, отсортированным по offer_id и sku_id (null первым).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Card1688"
+                  - $ref: "#/components/schemas/Cards1688"
+        "400":
+          description: Некорректный id (invalid_card_id) или пакет offer_ids (invalid_offer_ids), application/problem+json. Некорректная страница возвращает plain text.
+        "404":
+          description: Карточка с переданным id не найдена; code card_not_found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Внутренняя ошибка (application/problem+json).
+  /v1/stores:
+    get:
+      summary: Получить магазины Wildberries
+      operationId: getStores
+      security:
+        - LoginBearer: []
+      description: Возвращает магазины WB с id, оригинальным названием (name), торговой маркой (trade_mark), ИНН (inn), количеством товаров (card_count) и суммой заказов (orders_sum). Сортировка по trade_mark (null последним), затем id.
+      responses:
+        "200":
+          description: Список магазинов; data — пустой массив, если магазинов нет.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        [id, name, trade_mark, inn, card_count, orders_sum]
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        name:
+                          description: Оригинальное название магазина из wb_common.seller.name.
+                          type: string
+                          nullable: true
+                        trade_mark:
+                          type: string
+                          nullable: true
+                        inn:
+                          description: ИНН из wb_common.seller.tin; строка сохраняет ведущие нули.
+                          type: string
+                          nullable: true
+                        card_count:
+                          description: Количество карточек в wb_card.card для магазина.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        orders_sum:
+                          description: >-
+                            Сумма wb_order.order.price для магазина по заказам с
+                            created_at >= CURRENT_DATE - INTERVAL '30 days' (граница включена).
+                            null, если подходящих заказов нет.
+                          type: number
+                          nullable: true
+        "401":
+          description: Отсутствующий, неверный или истёкший токен входа; code invalid_login_token.
+        "500":
+          description: Ошибка получения списка магазинов; code internal_error.
+  /v1/orders:
+    get:
+      summary: Получить страницу заказов
+      operationId: getOrders
+      tags: [orders]
+      security:
+        - LoginBearer: []
+      description: >-
+        Объединяет заказы Ozon и WB, сортирует по дате по убыванию.
+        Размер страницы фиксирован — 50 записей. Ответ содержит только data,
+        без общего количества записей и страниц. Нижняя граница date_from
+        включена, верхняя date_to исключена: date >= date_from и date < date_to.
+        date_from не может быть позже date_to; равные даты дают пустой диапазон.
+        Непустой id выбирает точный order_id и применяется вместе с остальными
+        фильтрами до пагинации. Повторяющиеся order_id в строках возможны:
+        товарные позиции и площадки не объединяются в один заказ.
+      parameters:
+        - name: id
+          in: query
+          required: false
+          description: >-
+            ID заказа как строка из цифр 0–9 в диапазоне от 0 до
+            9223372036854775807. Знаки, пробелы, дробные значения и другие
+            символы запрещены. Ведущие нули допустимы. Без параметра или с
+            пустым значением фильтр по ID не применяется.
+          schema:
+            type: string
+            pattern: "^[0-9]*$"
+            example: "123456789"
+        - name: type
+          in: query
+          required: false
+          description: Площадка заказов — OZ для Ozon или WB для Wildberries. Без параметра или с пустым значением возвращает обе площадки.
+          schema:
+            type: string
+            enum: [OZ, WB, ""]
+        - name: page
+          in: query
+          required: false
+          description: Номер страницы, начиная с 1.
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: status
+          in: query
+          required: false
+          description: Точное значение статуса из БД; no_status выбирает заказы со статусом NULL. Если параметр отсутствует или пуст, фильтр не применяется.
+          schema:
+            type: string
+        - name: date_from
+          in: query
+          required: false
+          description: Начало диапазона включительно, YYYY-MM-DD, год от 1. Если параметр отсутствует или пуст, нижней границы нет.
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          required: false
+          description: Исключительная верхняя граница, YYYY-MM-DD, год от 1. Выбирает записи строго до 00:00 указанной даты. Если параметр отсутствует или пуст, верхней границы нет.
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Страница заказов; data — пустой массив, если совпадений нет.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Orders"
+        "400":
+          description: Некорректный ID, площадка, номер страницы, дата или порядок границ диапазона. Ответ в формате plain text. Для ID с нечисловыми символами возвращается сообщение о допустимых цифрах, для превышения int64 — «Некорректный id».
+          content:
+            text/plain:
+              schema:
+                type: string
+                enum:
+                  - invalid page number
+                  - ID заказа должен содержать только цифры.
+                  - Некорректный id
+                  - invalid type, expected OZ or WB
+                  - invalid date, expected YYYY-MM-DD
+                  - date_from must not be after date_to
+        "401":
+          description: Отсутствующий или неверный токен входа; code invalid_login_token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Внутренняя ошибка; code internal_error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/order/stats:
+    get:
+      summary: Получить суммы и количество отгрузок Ozon, число товаров и ежедневную статистику Ozon и WB
+      operationId: getOrderStats
+      tags: [orders]
+      security:
+        - LoginBearer: []
+      description: >-
+        Суммирует quantity * unit_price по статусам Ozon, исключая NULL.
+        В каждой строке data поле count содержит число уникальных
+        posting_number с данным статусом; несколько товарных позиций одной
+        отгрузки не увеличивают count. Это число отгрузок, а не количество
+        единиц товара или уникальных order_id. Суммы и count не ограничены
+        датами. Заказы WB не входят в data. Поле daily содержит количество всех
+        и доставленных заказов Ozon и WB за последние 30 календарных дней,
+        включая сегодня, от старых дат к новым. Дни определяются по created_at
+        в часовом поясе PostgreSQL; дни без заказов возвращаются с нулями.
+        Заказ Ozon учитывается один раз по паре client_id и order_id на дату
+        создания первой отгрузки; доставленным считается заказ, у которого все
+        отгрузки имеют текущий статус delivered. Заказ WB считается доставленным
+        при текущем статусе COMPLETED в wb_order.erp_state. Доставленные заказы
+        группируются по дате создания заказа, а не по дате доставки.
+        Поле products_count — количество уникальных идентификаторов из
+        1688.translated_card, 1688.card и jd.card. Для 1688 используется sku_id,
+        а при его отсутствии — offer_id; для JD — sku_id. Повторы между всеми
+        источниками объединяются, NULL не учитывается. Ограничения по дате нет.
+        Параметры id, type, пагинации, статуса и дат не обрабатываются этим запросом.
+      responses:
+        "200":
+          description: Суммы и число отгрузок по статусам, число товаров и 30 дней статистики. data — пустой массив, если нет отгрузок Ozon со статусом, отличным от NULL.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderStats"
+        "401":
+          description: Отсутствующий или неверный токен входа; code invalid_login_token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Внутренняя ошибка; code internal_error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /ping:
+    get:
+      security: []
+      summary: Health check
+      operationId: ping
+      tags: [system]
+      responses:
+        "204":
+          description: Service is up.
+  /v1/label/{source}/{posting_number}:
+    get:
+      summary: Get a posting's label
+      operationId: getLabel
+      description: Returns an Ozon PDF by posting number or a WB PNG/PDF by assembly order ID. Ozon account is resolved by posting_number without a client_id parameter. Ambiguous posting numbers return 409 even when only one account has a stored PDF.
+      tags: [label]
+      parameters:
+        - name: source
+          in: path
+          required: true
+          description: "Sales platform ID (legacy parameter name): 1 = Ozon, 2 = WB."
+          schema:
+            type: integer
+            enum: [1, 2]
+          example: 1
+        - name: posting_number
+          in: path
+          required: true
+          description: Ozon posting number or WB assembly order ID.
+          schema:
+            type: string
+          example: "41517061-0214-1"
+      responses:
+        "200":
+          description: The stored label (Ozon PDF, WB PDF or PNG).
+          headers:
+            Content-Disposition:
+              description: >-
+                inline; filename=<posting_number>.pdf or .png, with the file name quoted
+                when the posting number needs it.
+              schema:
+                type: string
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: The source is not an integer (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: No label is stored for this posting (code label_not_found).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Posting number belongs to multiple Ozon accounts (code label_ambiguous).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: The source is not supported (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/wb/supply/erp/{erp_supply_id}/document:
+    get:
+      summary: Получить штрихкод поставки WB по ID ERP
+      description: >-
+        Возвращает сохранённый PNG со штрихкодом поставки WB, не накладную.
+        Только чтение БД: без обращения к WB и постановки заданий.
+        Отсутствующая поставка и ещё не загруженный документ возвращают 404.
+      operationId: getWBSupplyDocumentByERP
+      tags: [supply]
+      parameters:
+        - name: erp_supply_id
+          in: path
+          required: true
+          description: Внешний строковый ID поставки ERP, не внутренний UUID.
+          schema:
+            type: string
+            minLength: 1
+          example: "ERP-123"
+      responses:
+        "200":
+          description: Сохранённый штрихкод поставки.
+          headers:
+            Content-Disposition:
+              description: inline; filename=<id>.png, при необходимости имя заключается в кавычки.
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Поставка или документ отсутствует (code supply_document_not_found).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Ошибка чтения данных (code internal_error).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/wb/supply/wb/{wb_supply_id}/document:
+    get:
+      summary: Получить штрихкод поставки WB по ID WB
+      description: >-
+        Возвращает сохранённый PNG со штрихкодом поставки WB, не накладную.
+        Только чтение БД: без обращения к WB и постановки заданий.
+        Отсутствующая поставка и ещё не загруженный документ возвращают 404.
+      operationId: getWBSupplyDocumentByWB
+      tags: [supply]
+      parameters:
+        - name: wb_supply_id
+          in: path
+          required: true
+          description: Внешний строковый ID поставки WB, не внутренний UUID.
+          schema:
+            type: string
+            minLength: 1
+          example: "WB-GI-123"
+      responses:
+        "200":
+          description: Сохранённый штрихкод поставки.
+          headers:
+            Content-Disposition:
+              description: inline; filename=<id>.png, при необходимости имя заключается в кавычки.
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Поставка или документ отсутствует (code supply_document_not_found).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Ошибка чтения данных (code internal_error).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/media/{origin_source}/{origin_id}/{position}:
+    get:
+      summary: Get a media file
+      description: >-
+        Returns an authenticated image by its position in the source card.
+        Card images may have any positive dimensions and are served byte for byte as uploaded, as JPEG
+        or PNG; Content-Type follows the stored content.
+      operationId: getMediaFile
+      tags: [media]
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+        - $ref: "#/components/parameters/Position"
+      responses:
+        "200":
+          description: The image file.
+          headers:
+            ETag:
+              description: SHA-256 checksum of the stored content.
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: The file has not changed.
+        "400":
+          description: The origin source or the position is not an integer (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Media file not found (code media_file_not_found).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: The origin source is below 1 or the position is negative (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    head:
+      summary: Get media file headers
+      operationId: headMediaFile
+      tags: [media]
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+        - $ref: "#/components/parameters/Position"
+      responses:
+        "200":
+          description: The file exists; only response headers are returned.
+        "304":
+          description: The file has not changed.
+        "400":
+          description: The origin source or the position is not an integer.
+        "404":
+          description: Media file not found.
+        "422":
+          description: The origin source is below 1 or the position is negative.
+  /v1/media/{origin_source}/{origin_id}/{position}/{checksum}/{filename}:
+    get:
+      summary: Get a versioned media file for marketplace import
+      description: >-
+        Returns an authenticated image by its position in the source card.
+        Card images may have any positive dimensions and are served byte for byte as uploaded, as JPEG
+        or PNG; Content-Type follows the stored content.
+      operationId: getVersionedMediaFile
+      tags: [media]
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+        - $ref: "#/components/parameters/Position"
+        - name: checksum
+          in: path
+          required: true
+          description: Lowercase hexadecimal SHA-256 of the stored file. Stale checksums return 404.
+          schema:
+            type: string
+        - name: filename
+          in: path
+          required: true
+          description: Must match the stored image format.
+          schema:
+            type: string
+            enum: [image.jpg, image.png]
+      responses:
+        "200":
+          description: The image file.
+          headers:
+            ETag:
+              description: SHA-256 checksum of the stored content.
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: The file has not changed.
+        "400":
+          description: The origin source or the position is not an integer (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Media file not found (code media_file_not_found).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: The origin source is below 1 or the position is negative (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    head:
+      summary: Get versioned media file headers
+      operationId: headVersionedMediaFile
+      tags: [media]
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+        - $ref: "#/components/parameters/Position"
+        - name: checksum
+          in: path
+          required: true
+          description: Lowercase hexadecimal SHA-256 of the stored file. Stale checksums return 404.
+          schema:
+            type: string
+        - name: filename
+          in: path
+          required: true
+          description: Must match the stored image format.
+          schema:
+            type: string
+            enum: [image.jpg, image.png]
+      responses:
+        "200":
+          description: The file exists; only response headers are returned.
+        "304":
+          description: The file has not changed.
+        "400":
+          description: The origin source or the position is not an integer.
+        "404":
+          description: Media file not found.
+        "422":
+          description: The origin source is below 1 or the position is negative.
+  /v1/media/{origin_source}/{origin_id}/{position}/{filename}:
+    get:
+      summary: Get a versioned media file for marketplace import
+      description: >-
+        Returns an authenticated image by its position in the source card.
+        Card images may have any positive dimensions and are served byte for byte as uploaded, as JPEG
+        or PNG; Content-Type follows the stored content.
+      operationId: getNamedMediaFile
+      tags: [media]
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+        - $ref: "#/components/parameters/Position"
+        - name: filename
+          in: path
+          required: true
+          description: Must match the stored image format.
+          schema:
+            type: string
+            enum: [image.jpg, image.png]
+      responses:
+        "200":
+          description: The image file.
+          headers:
+            ETag:
+              description: SHA-256 checksum of the stored content.
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: The file has not changed.
+        "400":
+          description: The origin source or the position is not an integer (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Media file not found (code media_file_not_found).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: The origin source is below 1 or the position is negative (code invalid_request).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    head:
+      summary: Get versioned media file headers
+      operationId: headNamedMediaFile
+      tags: [media]
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+        - $ref: "#/components/parameters/Position"
+        - name: filename
+          in: path
+          required: true
+          description: Must match the stored image format.
+          schema:
+            type: string
+            enum: [image.jpg, image.png]
+      responses:
+        "200":
+          description: The file exists; only response headers are returned.
+        "304":
+          description: The file has not changed.
+        "400":
+          description: The origin source or the position is not an integer.
+        "404":
+          description: Media file not found.
+        "422":
+          description: The origin source is below 1 or the position is negative.
+  /v1/media/{origin_source}/{origin_id}:
+    delete:
+      summary: Delete all images of a product card
+      description: >-
+        Requires a Bearer token on the normal HTTPS listener. Deletes every position
+        for the specified origin source and id. Repeating the request succeeds
+        even when no images remain.
+      operationId: deleteMediaGallery
+      tags: [media]
+      security:
+        - MediaWriteBearer: []
+        - LoginBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+      responses:
+        "204":
+          description: All matching images are deleted; no response body.
+        "400":
+          description: The origin source is not an integer (code invalid_request).
+        "401":
+          description: A valid media write Bearer token is required.
+        "422":
+          description: The origin source is not a valid value.
+    post:
+      summary: Create a product card's media gallery
+      description: >-
+        Requires a Bearer token on the normal HTTPS listener. The ZIP's PNG and JPEG files
+        are naturally sorted by archive path and become zero-based card positions.
+        Images may have any positive dimensions. Each image is stored unchanged, in the format it
+        was uploaded in. A position that is already taken keeps
+        its image and is reported as skipped, so a gallery is replaced by
+        deleting it first. Inserts are not wrapped in a shared transaction; a database
+        failure can leave a partial gallery. URLs without a checksum require cache revalidation. Responses cached with
+        the previous immutable policy cannot be revoked by the server. At most 30 images, 16 MiB per image,
+        and 64 MiB of unpacked image content are accepted. Origin IDs ending in -rich
+        are not accepted.
+      operationId: createMediaGallery
+      tags: [media]
+      security:
+        - MediaWriteBearer: []
+        - LoginBearer: []
+      parameters:
+        - $ref: "#/components/parameters/OriginSource"
+        - $ref: "#/components/parameters/OriginID"
+      requestBody:
+        required: true
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+          application/x-zip-compressed:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: The gallery was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaUpload"
+        "400":
+          description: The archive is not a readable ZIP (code broken_archive).
+        "401":
+          description: A valid media write Bearer token is required.
+        "413":
+          description: The archive exceeds 64 MiB.
+        "415":
+          description: Content-Type is neither application/zip nor application/x-zip-compressed.
+        "422":
+          description: The archive or its images are invalid (code invalid_media_upload).
+components:
+  securitySchemes:
+    LoginBearer:
+      type: http
+      scheme: bearer
+      description: Подписанный токен из POST /v1/login, действительный 7 дней. Подпись проверяется ключами HTTP_TOKEN_SIGNATURE_KEYS; просроченный токен даёт 401.
+    PriceWriteBearer:
+      type: http
+      scheme: bearer
+      description: Отдельный токен из HTTP_PRICE_WRITE_TOKENS.
+    MediaWriteBearer:
+      type: http
+      scheme: bearer
+      description: Independent random tokens may be issued and revoked per client.
+  parameters:
+    OriginSource:
+      name: origin_source
+      in: path
+      required: true
+      description: Card source id from source.external.
+      schema:
+        type: integer
+        minimum: 1
+      example: 1
+    OriginID:
+      name: origin_id
+      in: path
+      required: true
+      description: Card id in the external source.
+      schema:
+        type: string
+      example: "650788159970"
+    Position:
+      name: position
+      in: path
+      required: true
+      description: Zero-based image position in the card.
+      schema:
+        type: integer
+        minimum: 0
+      example: 0
+  schemas:
+    Orders:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/Order"
+    Order:
+      type: object
+      required: [order_id, name, price, status, date, type, seller_name, image]
+      properties:
+        order_id:
+          type: object
+          description: >-
+            Текущий JSON-формат pgtype.Uint64. Тип не реализует MarshalJSON
+            и возвращается объектом с полями Uint64 и Valid.
+            При Valid=false значение идентификатора отсутствует в БД.
+          required: [Uint64, Valid]
+          properties:
+            Uint64:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+            Valid:
+              type: boolean
+        name:
+          type: string
+          nullable: true
+        seller_name:
+          description: Название магазина заказа; null, если не сохранено.
+          type: string
+          nullable: true
+        image:
+          description: URL изображения товара; null, если изображение отсутствует. Относительные URL разрешаются от адреса API.
+          type: string
+          nullable: true
+        price:
+          type: number
+          format: float
+          nullable: true
+          description: Для Ozon — quantity * unit_price, для WB — сохранённая цена заказа.
+        status:
+          type: string
+          nullable: true
+          description: Сохранённый статус Ozon. У заказов WB сейчас возвращается null.
+        date:
+          type: string
+          nullable: true
+          description: >-
+            pgtype.Timestamp сериализуется без часового пояса.
+            Также поддерживаются значения infinity и -infinity.
+          example: "2026-12-10T12:00:00"
+        type:
+          type: string
+          nullable: true
+          description: Источник заказа — OZ для Ozon или WB для Wildberries.
+    OrderStats:
+      type: object
+      required: [data, daily, products_count]
+      properties:
+        products_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Количество уникальных COALESCE(sku_id, offer_id) из 1688.translated_card и 1688.card вместе с sku_id из jd.card. Повторы между источниками объединяются, NULL не учитывается.
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderStat"
+        daily:
+          type: array
+          minItems: 30
+          maxItems: 30
+          description: Количество заказов Ozon и WB по дате создания, включая сегодня, по возрастанию даты.
+          items:
+            $ref: "#/components/schemas/DailyOrderStat"
+    DailyOrderStat:
+      type: object
+      required: [date, orders_count, delivered_count]
+      properties:
+        date:
+          type: string
+          format: date
+          example: "2026-12-11"
+        orders_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число всех заказов Ozon и WB, включая отменённые и заказы без статуса.
+        delivered_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Число заказов из orders_count, которые сейчас доставлены.
+    OrderStat:
+      type: object
+      required: [status, sum, count]
+      properties:
+        status:
+          type: string
+          nullable: true
+        sum:
+          type: number
+          format: double
+          nullable: true
+          description: Сумма quantity * unit_price для данного статуса Ozon.
+        count:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Число уникальных posting_number Ozon с данным статусом, COUNT(DISTINCT posting_number), без ограничения по дате. Не число товарных позиций, единиц товара или уникальных order_id.
+    OzonContainerDocument:
+      type: object
+      required: [state, ready, containersCount, postingNumbers, scope]
+      properties:
+        carriageId:
+          type: integer
+          format: int64
+        state:
+          type: string
+          enum:
+            [
+              waiting_allocation,
+              planned,
+              creating,
+              linked,
+              prepared,
+              approving,
+              confirmed,
+              blocked,
+            ]
+        ready:
+          type: boolean
+        containersCount:
+          type: integer
+        postingNumbers:
+          type: array
+          items:
+            type: string
+        scope:
+          type: string
+          enum: [carriage]
+    Cards1688:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Card1688"
+    Card1688:
+      type: object
+      description: Одна карточка SKU. Для товара без вариантов sku_id равен null. При выборке по id заполняется stores; в списках stores равен null.
+      required: [id, offer_id, sku_id, title]
+      properties:
+        id:
+          type: string
+        offer_id:
+          type: integer
+          format: int64
+        sku_id:
+          type: integer
+          format: int64
+          nullable: true
+        title:
+          type: string
+        category_id:
+          type: integer
+          format: int64
+          nullable: true
+        category:
+          description: Название категории из 1688.category_map; пустая строка, если соответствие не найдено.
+          type: string
+        price:
+          type: number
+          nullable: true
+        ozon_price:
+          description: Цена товара из ozon_card.price; null, если значение отсутствует.
+          type: number
+          nullable: true
+        wb_price:
+          description: Цена товара из wb_card.price; null, если значение отсутствует.
+          type: number
+          nullable: true
+        orders_count:
+          description: Общее количество записей заказов Ozon и WB для SKU.
+          type: integer
+          format: int64
+          nullable: true
+        orders_sum:
+          description: Сумма quantity * unit_price по позициям заказов Ozon и price по заказам WB для SKU.
+          type: number
+          nullable: true
+        sellers_count:
+          description: Количество записей wb_card.nomenclature с совпавшим vendor_code, до LIMIT 1; null, если совпадений нет. Это не число уникальных магазинов и не длина stores.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        stores:
+          description: >-
+            Размещения WB, загружаемые только при выборке карточки по id.
+            vendor_code составляется как offer_id-sku_id, а без SKU — как offer_id.
+            Результат отсортирован по nm_id по убыванию, не более 100 строк.
+            Остатки не агрегируются: несколько записей stock могут дать несколько строк.
+            Если размещений нет, возвращается []; в списках карточек — null.
+          type: array
+          nullable: true
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CardStorePlacement1688"
+        ozon_markup:
+          description: Маржа OZON из ozon_card.price.markup. Возвращается без пересчёта; null, если значение отсутствует.
+          type: number
+          nullable: true
+          example: 12.5
+        wb_markup:
+          description: Маржа WB из wb_card.price.markup. Возвращается без пересчёта; null, если значение отсутствует.
+          type: number
+          nullable: true
+          example: 0
+        image:
+          description: Одна ссылка на изображение SKU; null, если не сохранена.
+          type: string
+          nullable: true
+        description_images:
+          type: array
+          nullable: true
+          items: { type: string }
+        length:
+          type: number
+          nullable: true
+        width:
+          type: number
+          nullable: true
+        height:
+          type: number
+          nullable: true
+        dimension_unit:
+          description: Размеры хранятся и возвращаются в миллиметрах.
+          type: string
+          enum: [mm]
+        weight:
+          type: number
+          nullable: true
+        weight_unit:
+          description: Масса хранится и возвращается в граммах.
+          type: string
+          enum: [g]
+        attributes:
+          description: Характеристики конкретной SKU; значения SKU имеют приоритет над общими.
+          type: array
+          nullable: true
+          items:
+            type: object
+            required: [name, values]
+            properties:
+              name: { type: string }
+              values: { type: array, items: { type: string } }
+    CardStorePlacement1688:
+      type: object
+      description: Размещение WB. Статус продаж вычисляется клиентом и не входит в ответ API.
+      required: [seller_name, platform, price, amount]
+      properties:
+        seller_name:
+          description: Название из wb_common.seller.trade_mark; null, если магазин или название отсутствует.
+          type: string
+          nullable: true
+        platform:
+          description: Текущая выборка размещений возвращает только WB.
+          type: string
+          enum: [wb]
+        price:
+          description: Цена из wb_card.price.price в рублях; null, если не сохранена. Нулевое значение сохраняется.
+          type: number
+          nullable: true
+          example: 3592
+        amount:
+          description: Остаток из wb_card.stock.amount; null, если запись остатка отсутствует.
+          type: integer
+          format: int32
+          nullable: true
+          example: 70
+    MediaUpload:
+      type: object
+      required: [files]
+      properties:
+        files:
+          type: array
+          items:
+            type: object
+            required: [position, path, bytes, status, url]
+            properties:
+              position: { type: integer, minimum: 0 }
+              path: { type: string }
+              bytes: { type: integer, minimum: 0 }
+              status: { type: string, enum: [created] }
+              url: { type: string }
+    Problem:
+      description: RFC 9457 Problem Details.
+      type: object
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+          example: Not Found
+        status:
+          type: integer
+          example: 404
+        detail:
+          type: string
+          example: Label was not found
+        instance:
+          type: string
+          example: /v1/label/1/41517061-0214-1
+        code:
+          type: string
+          description: >-
+            Stable error code: label_not_found, supply_document_not_found, media_file_not_found,
+            card_not_found, invalid_request or internal_error. Absent for status-only problems
+            such as an unknown route.
+          example: label_not_found
+        errors:
+          type: array
+          description: The rejected path values, for invalid_request.
+          items:
+            $ref: "#/components/schemas/InvalidParam"
+      required: [type, title, status]
+    InvalidParam:
+      type: object
+      properties:
+        path:
+          type: string
+          example: source
+        code:
+          type: string
+          description: The go-playground/validator tag, or type for a value that is not a number.
+          example: oneof
+        message:
+          type: string
+          example: source must be one of [1 2]
+      required: [path, message]

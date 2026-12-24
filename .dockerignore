@@ -1,0 +1,11 @@
+.git
+.idea
+bin
+config/local.toml
+coverage.*
+*.test
+*.out
+
+# Локальные материалы агента
+.superpowers
+docs/superpowers
